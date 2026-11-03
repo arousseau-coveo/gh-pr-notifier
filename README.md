@@ -15,7 +15,9 @@ Two notification streams, each diffed between runs so only **new** items fire:
 - `🔍 Needs my review (no bots)`
 - `My PRs`
 
-`${user}` in the queries is resolved via `gh api user`. It then calls the GitHub API through `gh` and
+`${user}` in the queries is resolved via `gh api user`. Qualifiers using `${owner}` or `${repository}`
+(e.g. `repo:${owner}/${repository}`, which VS Code fills from the open workspace) are dropped, so the
+poller searches across every repo. It then calls the GitHub API through `gh` and
 posts notifications with `terminal-notifier`. State lives in `state.json` (gitignored); first run
 seeds state silently so there's no backlog spam.
 

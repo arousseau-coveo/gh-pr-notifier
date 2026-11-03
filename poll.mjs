@@ -168,6 +168,10 @@ function saveState(state) {
 // -------------------------------------------------------------------------
 function main() {
   const login = gh("user").login;
+  // VS Code fills ${owner}/${repository} from the open workspace; a background poll has none, so
+  // drop any qualifier using them (the search then spans every repo) and resolve ${user} ourselves.
+  // TODO: also resolve the extension's ${today-Nd} date variable if a query ever uses it.
+  const resolveQuery = (q) => q.replace(/\S*\$\{(?:owner|repository)\}\S*\s*/g, "").replaceAll("${user}", login).trim();
   const { reviewQueue, myPrs } = readQueries();
   if (!reviewQueue) console.error(`Query "${REVIEW_QUEUE_LABEL}" not found in settings.json`);
 
@@ -177,7 +181,7 @@ function main() {
 
   // ---- Stream 1: needs my review ----
   if (reviewQueue) {
-    const q = reviewQueue.replaceAll("${user}", login);
+    const q = resolveQuery(reviewQueue);
     const items = search(q);
     const prevSet = new Set(prev?.reviewQueue || []);
     for (const it of items) {
@@ -191,7 +195,7 @@ function main() {
 
   // ---- Stream 2: review activity on my PRs ----
   if (myPrs) {
-    const q = myPrs.replaceAll("${user}", login);
+    const q = resolveQuery(myPrs);
     const myItems = search(q);
     const prevReviews = prev?.myPrReviews || {};
     const prevComments = prev?.myPrComments || {};
