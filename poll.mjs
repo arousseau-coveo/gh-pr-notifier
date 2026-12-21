@@ -4,7 +4,7 @@
 // Stream 2: New review activity (APPROVED / CHANGES_REQUESTED / COMMENTED) on MY PRs ("My PRs" query).
 // State is diffed between runs so only *new* items fire a notification.
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { readFileSync, writeFileSync, existsSync, mkdirSync, chmodSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
@@ -56,6 +56,19 @@ const NOTIFY_COMMENTS = truthy(env("NOTIFY_COMMENTS") ?? FILE.notifyComments, tr
 // name, e.g. renovate-coveo, stepsecurity-app). Case-insensitive substring match. Comma-sep / array.
 const parseList = (v) => (Array.isArray(v) ? v : String(v).split(",")).map((s) => s.trim().toLowerCase()).filter(Boolean);
 const IGNORE_AUTHORS = parseList(env("IGNORE_AUTHORS") ?? FILE.ignoreAuthors ?? "");
+
+// What a plain click on a "PR needs your review" notification does:
+//   "github" (default) opens the PR on github.com;
+//   "claude" opens a new Claude Code chat in VS Code with the review prompt prefilled (not sent);
+//   "both" does both: the PR in your browser and the prefilled Claude Code chat.
+const REVIEW_CLICK_ACTION = String(pick("REVIEW_CLICK_ACTION", "reviewClickAction", "github")).toLowerCase();
+// Also show "Open PR" / "Review in Claude" / "Both" buttons on those notifications, so you can pick
+// per notification. Needs terminal-notifier >= 3 (-action). A small background process waits for
+// the choice, for up to REVIEW_ACTIONS_TIMEOUT seconds.
+const REVIEW_ACTIONS = truthy(env("REVIEW_ACTIONS") ?? FILE.reviewActions, true);
+const REVIEW_ACTIONS_TIMEOUT = Number(pick("REVIEW_ACTIONS_TIMEOUT", "reviewActionsTimeout", 86400)) || 86400;
+// Prompt prefilled in that chat; {url} is replaced by the PR URL.
+const REVIEW_PROMPT = String(pick("REVIEW_PROMPT", "reviewPrompt", "/code-review {url}"));
 // -------------------------------------------------------------------------
 
 // Decide if a comment/review author is a bot. Takes the API `user` object so we can read its
@@ -83,6 +96,29 @@ function safeOpenUrl(u) {
   } catch { return null; }
 }
 
+// The one non-GitHub link the tool may open: the Claude Code extension's deep link, which opens a
+// new chat with a prefilled prompt the user still has to send. Exact scheme + authority + path,
+// a prompt-only query, and the PR URL inside the prompt must itself be a canonical github.com PR
+// URL, so nothing from a PR title or comment can reach the prompt.
+const CLAUDE_LINK = "vscode://anthropic.claude-code/open";
+const PR_URL_RE = /^https:\/\/github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/pull\/[1-9][0-9]*$/;
+
+function claudeReviewLink(prUrl) {
+  const safe = safeOpenUrl(prUrl);
+  if (!safe || !PR_URL_RE.test(safe)) return null;
+  return `${CLAUDE_LINK}?prompt=${encodeURIComponent(REVIEW_PROMPT.replaceAll("{url}", safe))}`;
+}
+
+function isClaudeReviewLink(u) {
+  try {
+    const x = new URL(u);
+    if (x.protocol !== "vscode:" || x.host !== "anthropic.claude-code" || x.pathname !== "/open") return false;
+    if (x.hash || [...x.searchParams.keys()].join() !== "prompt") return false;
+    const m = /https:\/\/github\.com\/\S+/.exec(x.searchParams.get("prompt") || "");
+    return !!m && PR_URL_RE.test(m[0]);
+  } catch { return false; }
+}
+
 function gh(path, args = []) {
   const out = execFileSync(GH, ["api", ...args, path], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
   return JSON.parse(out);
@@ -93,17 +129,69 @@ function search(query) {
   return gh("search/issues", ["-X", "GET", "-f", "per_page=100", "-f", `q=${query}`]).items || [];
 }
 
-function notify({ title, subtitle, message, url, group }) {
-  // Args are passed as an array (no shell); untrusted values can't inject flags. The URL is shown
-  // in the body so you see the destination before clicking, and -open only ever receives a URL
-  // that passed the github.com allowlist. `-execute` (arbitrary shell) is never used.
-  const open = safeOpenUrl(url);
-  const body = open ? `${message}\n${open}` : message;
+function notify({ title, subtitle, message, url, clickUrl, group }) {
+  // Args are passed as an array (no shell); untrusted values can't inject flags. The GitHub URL is
+  // shown in the body so you see the destination before clicking, and -open only ever receives a
+  // URL that passed the github.com allowlist, or a Claude Code review link (isClaudeReviewLink).
+  // `-execute` (arbitrary shell) is never used.
+  const shown = safeOpenUrl(url);
+  const open = clickUrl && isClaudeReviewLink(clickUrl) ? clickUrl : shown;
+  const hint = open && open !== shown ? "\nClick: review in Claude Code" : "";
+  const body = shown ? `${message}\n${shown}${hint}` : message;
   const args = ["-title", title, "-subtitle", subtitle || "", "-message", body];
   if (group) args.push("-group", group);
   if (open) args.push("-open", open);
   try { execFileSync(NOTIFIER, args, { stdio: "ignore" }); }
   catch (e) { console.error("notify failed:", e.message); }
+}
+
+// ---- review notification with a choice ----------------------------------
+// Buttons, and what a plain click on the body does (defaultChoice: "github" | "claude" | "both").
+const CHOICES = { "Open PR": "github", "Review in Claude": "claude", "Both": "both" };
+
+// Only these two links can ever be opened from a choice, both rebuilt from a canonical PR URL.
+function choiceTargets(prUrl, choice) {
+  const pr = safeOpenUrl(prUrl);
+  if (!pr || !PR_URL_RE.test(pr)) return [];
+  const claude = claudeReviewLink(pr);
+  if (choice === "claude") return claude ? [claude] : [pr];
+  if (choice === "both") return claude ? [pr, claude] : [pr];
+  return [pr];
+}
+
+// -action makes terminal-notifier wait for the answer, so run the wait in a detached copy of this
+// script (own process group, so it outlives the poll run and launchd's cleanup of it).
+function notifyReview({ title, subtitle, message, prUrl, defaultChoice, group }) {
+  const pr = safeOpenUrl(prUrl);
+  if (!REVIEW_ACTIONS || !pr || !PR_URL_RE.test(pr) || !claudeReviewLink(pr)) {
+    const clickUrl = defaultChoice === "github" ? null : claudeReviewLink(prUrl);
+    return notify({ title, subtitle, message, url: prUrl, clickUrl, group });
+  }
+  const payload = JSON.stringify({ title, subtitle, message, prUrl: pr, defaultChoice, group });
+  try {
+    spawn(process.execPath, [fileURLToPath(import.meta.url), "--await-choice", payload],
+      { detached: true, stdio: "ignore", env: process.env }).unref();
+  } catch (e) { console.error("notify failed:", e.message); }
+}
+
+// Child mode: show the notification with buttons, wait, open what was picked. No shell anywhere:
+// terminal-notifier and /usr/bin/open get argument arrays, and the URLs come from choiceTargets.
+function awaitChoice(payload) {
+  const { title, subtitle, message, prUrl, defaultChoice, group } = JSON.parse(payload);
+  const label = Object.keys(CHOICES).find((k) => CHOICES[k] === defaultChoice) || "Open PR";
+  const body = `${message}\n${prUrl}\nClick: ${label} (or pick under Options)`;
+  const args = ["-title", title, "-subtitle", subtitle || "", "-message", body,
+    "-action", Object.keys(CHOICES).join(","), "-timeout", String(REVIEW_ACTIONS_TIMEOUT)];
+  if (group) args.push("-group", group);
+  let out = "";
+  try { out = execFileSync(NOTIFIER, args, { encoding: "utf8" }).trim(); }
+  catch (e) { if (e.status !== 6) console.error("notify failed:", e.message); return; } // 6 = timeout
+  const choice = out === "@ACTIONCLICKED" ? defaultChoice : CHOICES[out];
+  if (!choice) return; // @CLOSED, @TIMEOUT, anything unexpected
+  for (const u of choiceTargets(prUrl, choice)) {
+    try { execFileSync("/usr/bin/open", [u], { stdio: "ignore" }); }
+    catch (e) { console.error("open failed:", e.message); }
+  }
 }
 
 // Strip JSONC comments + trailing commas. String-aware: regexes mangle globs like "**/.tox/**",
@@ -188,7 +276,8 @@ function main() {
       state.reviewQueue.push(it.html_url);
       if (!firstRun && !prevSet.has(it.html_url)) {
         const repo = it.repository_url.split("/repos/")[1] || "";
-        notify({ title: "🔍 PR needs your review", subtitle: repo, message: it.title, url: it.html_url, group: `review-${it.html_url}` });
+        notifyReview({ title: "🔍 PR needs your review", subtitle: repo, message: it.title, prUrl: it.html_url,
+          defaultChoice: REVIEW_CLICK_ACTION, group: `review-${it.html_url}` });
       }
     }
   }
@@ -260,4 +349,5 @@ function main() {
     : `OK: tracking ${state.reviewQueue.length} review-queue PRs, ${Object.keys(state.myPrReviews).length} my-PR reviews, ${Object.keys(state.myPrComments).length} comments.`);
 }
 
-main();
+if (process.argv[2] === "--await-choice") awaitChoice(process.argv[3]);
+else main();

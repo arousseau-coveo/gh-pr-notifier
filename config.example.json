@@ -11,6 +11,13 @@
   "notifyComments": true,
   "ignoreAuthors": ["renovate-coveo", "stepsecurity-app"],
 
+  "_review_click_comment": "Clicking a 'PR needs your review' notification: \"github\" opens the PR, \"claude\" opens a new Claude Code chat in your last-used VS Code window with reviewPrompt prefilled (you still press Enter), \"both\" does both. {url} is the PR URL.",
+  "reviewClickAction": "github",
+  "reviewPrompt": "/code-review {url}",
+  "_review_actions_comment": "Also show Open PR / Review in Claude / Both buttons on those notifications (needs terminal-notifier 3.x). A background process waits up to reviewActionsTimeout seconds for your pick.",
+  "reviewActions": true,
+  "reviewActionsTimeout": 86400,
+
   "_paths_comment": "ADVANCED — usually OMIT these. They auto-default correctly: editor settings under ~/Library/Application Support/Code, state next to the script, gh/terminal-notifier resolved from the plist/PATH. Set them only to override, using REAL absolute paths (the <...> below are placeholders, not valid values).",
   "editorSettingsPath": "<abs path to your editor settings.json>",
   "stateDir": "<abs path to a writable state dir>",
