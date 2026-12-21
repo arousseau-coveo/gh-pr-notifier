@@ -24,8 +24,8 @@ seeds state silently so there's no backlog spam.
 > **Click-to-open is host-locked.** The notification body shows the destination URL, and clicking
 > opens it via macOS LaunchServices — but only if the URL passes a hard allowlist (`https` +
 > `github.com` host, parsed not regex-matched). A non-GitHub or non-https URL is shown but **not**
-> made clickable, so the tool can never open anything but a GitHub PR. `terminal-notifier`'s
-> `-execute` (arbitrary shell) is never used.
+> made clickable, so the tool can never open anything but a GitHub PR (or a Claude Code review chat
+> for it). `terminal-notifier`'s `-execute` (arbitrary shell) is never used.
 
 ## When it syncs
 
@@ -41,7 +41,7 @@ Both agents launch via `run.sh`, which injects the scoped token (below) and then
 
 - [`gh`](https://cli.github.com/) — authenticated (`gh auth login`)
 - `node` (ESM, no npm deps)
-- [`terminal-notifier`](https://github.com/julienXX/terminal-notifier) — `brew install terminal-notifier` (used `-open`-only, never `-execute`)
+- [`terminal-notifier`](https://github.com/julienXX/terminal-notifier) — `brew install terminal-notifier` (used with `-open` and `-action`, never `-execute`; `-action` buttons need 3.x)
 
 ## Install
 
@@ -82,12 +82,28 @@ Config file: `$GH_PR_NOTIFIER_CONFIG`, else `~/.config/gh-pr-notifier/config.jso
 | My-PRs query (direct) | `MY_PRS_QUERY` | `myPrsQuery` | — |
 | Review states to notify on | `NOTIFY_REVIEW_STATES` | `notifyReviewStates` | `APPROVED,CHANGES_REQUESTED,COMMENTED` |
 | Notify on comments/replies on my PRs | `NOTIFY_COMMENTS` | `notifyComments` | `true` |
+| Plain click on a "needs your review" notification: `github`, `claude` or `both` | `REVIEW_CLICK_ACTION` | `reviewClickAction` | `github` |
+| Show Open PR / Review in Claude / Both buttons on those notifications | `REVIEW_ACTIONS` | `reviewActions` | `true` |
+| How long those buttons stay live, in seconds | `REVIEW_ACTIONS_TIMEOUT` | `reviewActionsTimeout` | `86400` |
+| Prompt prefilled in Claude Code (`{url}` = PR URL) | `REVIEW_PROMPT` | `reviewPrompt` | `/code-review {url}` |
 | Extra bot authors to silence (substring) | `IGNORE_AUTHORS` | `ignoreAuthors` | — |
 | Editor settings.json path | `EDITOR_SETTINGS` | `editorSettingsPath` | VS Code path |
 | State dir | `STATE_DIR` | `stateDir` | `~/.local/share/gh-pr-notifier` |
 | `gh` binary | `GH_BIN` | `ghBin` | from `PATH` |
 | `terminal-notifier` binary | `NOTIFIER_BIN` | `notifierBin` | from `PATH` |
 
+- **Review in Claude Code:** with `reviewClickAction: "claude"`, clicking a "PR needs your review"
+  notification opens `vscode://anthropic.claude-code/open?prompt=...`: a new Claude Code chat with
+  `reviewPrompt` prefilled. The prompt is not sent until you press Enter. The link goes to the VS Code
+  window you used last, so keep the workspace you review from focused. The PR's GitHub URL stays in
+  the notification body. If the prompt doesn't contain a canonical PR URL, the click falls back to GitHub.
+  With `reviewClickAction: "both"` (needs `reviewActions`), one click opens the PR in your browser **and** the prefilled
+  Claude Code chat.
+- **Choose per notification:** with `reviewActions` (on by default), "PR needs your review"
+  notifications also carry **Open PR**, **Review in Claude** and **Both** buttons (hover, then
+  *Options*). A detached copy of `poll.mjs` (`--await-choice`) waits for the answer for up to
+  `reviewActionsTimeout` seconds, then exits; after that the notification no longer does anything
+  when clicked. Set `reviewActions: false` to go back to a plain click-to-open notification.
 - **No VS Code?** Set `reviewQueueQuery` / `myPrsQuery` directly and `settings.json` is never read.
 - **Add/remove bots / stop notifying on approvals:** edit the query / `notifyReviewStates`.
 
@@ -111,8 +127,11 @@ Config file: `$GH_PR_NOTIFIER_CONFIG`, else `~/.config/gh-pr-notifier/config.jso
   is then the correct setup.
 - **No language dependencies.** `poll.mjs` uses only Node built-ins — no npm tree to compromise.
 - **URL open is host-locked.** Click-to-open passes through a parsed `https` + `github.com`
-  allowlist (`safeOpenUrl`), and the URL is shown in the notification body. The tool cannot open
-  a non-GitHub or non-https URL. `terminal-notifier`'s `-execute` (arbitrary shell) is never used.
+  allowlist (`safeOpenUrl`), and the URL is shown in the notification body. The one exception is
+  the opt-in Claude Code review link (`isClaudeReviewLink`): exact `vscode://anthropic.claude-code/open`,
+  a `prompt`-only query, built from the validated PR URL and never from a PR title or comment.
+  The choice buttons open only those two links (`choiceTargets`), via `/usr/bin/open` with an
+  argument array; no shell is involved. `terminal-notifier`'s `-execute` (arbitrary shell) is never used.
 - **Pinned binaries.** `brew pin node gh terminal-notifier` prevents a `brew upgrade` from silently
   swapping in a tampered version (unpin to take security updates). terminal-notifier is
   unmaintained (last release 2017) but distributed via homebrew/core with a checksummed bottle.
